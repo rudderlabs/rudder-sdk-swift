@@ -18,8 +18,9 @@ final class EventWriter {
     private let uploadChannel: AsyncChannel<String>
     private let flushEvent = ProcessingEvent(type: .flush)
     private var lastEventAnonymousId: String?
+    private var writeTask: Task<Void, Never>?
     private var storage: Storage {
-        return self.analytics.configuration.storage
+        return self.analytics.storage
     }
     
     init(analytics: Analytics, writeChannel: AsyncChannel<ProcessingEvent>, uploadChannel: AsyncChannel<String>) {
@@ -30,31 +31,28 @@ final class EventWriter {
         self.lastEventAnonymousId = storage.read(key: Constants.storageKeys.lastEventAnonymousId) ?? analytics.anonymousId
     }
     
+    // Sends at once, not from a new task, so an event that reaches the writer before shutdown is in the channel when shutdown closes it.
     func put(_ event: Event) {
-        Task {
-            do {
-                let processingEvent = ProcessingEvent(type: .message, event: event)
-                try self.writeChannel.send(processingEvent)
-                self.analytics.logger.verbose(log: "EventWriter: Event queued for writing (messageId=\(event.messageId))")
-            } catch {
-                self.analytics.logger.error(log: "Failed to send event to writeChannel", error: error)
-            }
+        do {
+            let processingEvent = ProcessingEvent(type: .message, event: event)
+            try self.writeChannel.send(processingEvent)
+            self.analytics.logger.verbose(log: "EventWriter: Event queued for writing (messageId=\(event.messageId))")
+        } catch {
+            self.analytics.logger.error(log: "Failed to send event to writeChannel", error: error)
         }
     }
 
     func flush() {
         self.analytics.logger.debug(log: "EventWriter: Flush signal sent to upload channel")
-        Task {
-            do {
-                try self.writeChannel.send(self.flushEvent)
-            } catch {
-                self.analytics.logger.error(log: "Failed to send flush signal to writeChannel", error: error)
-            }
+        do {
+            try self.writeChannel.send(self.flushEvent)
+        } catch {
+            self.analytics.logger.error(log: "Failed to send flush signal to writeChannel", error: error)
         }
     }
     
     func start() {
-        Task { [weak self] in
+        self.writeTask = Task { [weak self] in
             guard let self else { return }
             
             for await event in self.writeChannel.receive() {
@@ -102,6 +100,13 @@ final class EventWriter {
     func stop() {
         guard !self.writeChannel.isClosed else { return }
         self.writeChannel.close()
+    }
+
+    /**
+     Returns after the writer stores the events that it received before `stop()`.
+     */
+    func waitUntilStopped() async {
+        await self.writeTask?.value
     }
 
     private func updateAnonymousIdAndRolloverIfNeeded(processingEvent: ProcessingEvent) async {

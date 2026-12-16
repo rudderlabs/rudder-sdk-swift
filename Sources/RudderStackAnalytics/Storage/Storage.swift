@@ -119,11 +119,26 @@ protocol Storage: KeyValueStorage, EventStorage {
     var eventStorageMode: StorageMode { get }
     
     /**
+     Removes all batches associated with the current write key.
+     */
+    func removeAllEvents() async
+
+    /**
+     Removes all `UserDefaults` values associated with the current write key.
+     */
+    func removeAllValues()
+}
+
+extension Storage {
+    /**
      Removes all batches and `UserDefaults` values associated with the current write key.
 
      **Note**: It is recommended to use this API during shutdown to ensure storage is not removed abruptly, which could lead to unexpected errors.
      */
-    func removeAll() async
+    func removeAll() async {
+        await self.removeAllEvents()
+        self.removeAllValues()
+    }
 }
 
 // MARK: - StorageMode

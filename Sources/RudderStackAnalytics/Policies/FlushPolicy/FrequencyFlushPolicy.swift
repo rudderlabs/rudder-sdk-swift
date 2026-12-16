@@ -33,8 +33,19 @@ import Foundation
  */
 public final class FrequencyFlushPolicy: FlushPolicy {
     
-    /// The timer responsible for periodic flush operations.
-    private var flushTimer: Timer?
+    // Configurations can share one policy, so each instance keeps its own timer. Instances schedule and cancel from different threads.
+    private let lock = NSLock()
+    private var timers: [ObjectIdentifier: ScheduledTimer] = [:]
+
+    private struct ScheduledTimer {
+        weak var owner: Analytics?
+        let timer: Timer
+    }
+
+    /// The timer that runs the periodic flush operations of `analytics`.
+    func flushTimer(for analytics: Analytics) -> Timer? {
+        lock.withLock { timers[ObjectIdentifier(analytics)]?.timer }
+    }
 
     /// The interval, in milliseconds, at which flush operations occur.
     private(set) var flushIntervalInMillis: UInt64
@@ -56,21 +67,43 @@ public final class FrequencyFlushPolicy: FlushPolicy {
     func scheduleFlush(analytics: Analytics) {
         let millisecondsInSecond: TimeInterval = 1000.0
         
-        self.flushTimer = Timer.scheduledTimer(
+        let newTimer = Timer.scheduledTimer(
             withTimeInterval: TimeInterval(flushIntervalInMillis) / millisecondsInSecond,
             repeats: true,
             block: { [weak analytics] _ in
                 analytics?.flush()
             }
         )
+        let key = ObjectIdentifier(analytics)
+        let replacedTimers = lock.withLock {
+            // A released instance cannot cancel its own timer.
+            let replaced = timers.filter { $0.key == key || $0.value.owner == nil }
+            replaced.keys.forEach { timers[$0] = nil }
+            timers[key] = ScheduledTimer(owner: analytics, timer: newTimer)
+            return replaced.values.map(\.timer)
+        }
+        replacedTimers.forEach { $0.invalidate() }
     }
 
     /**
-     Cancels the scheduled periodic flush operations.
+     Cancels the scheduled flush operations of `analytics`. The timers of other instances keep running.
+     */
+    func cancelScheduleFlush(analytics: Analytics) {
+        let ownTimer = lock.withLock {
+            timers.removeValue(forKey: ObjectIdentifier(analytics))?.timer
+        }
+        ownTimer?.invalidate()
+    }
+
+    /**
+     Cancels the scheduled periodic flush operations of every instance.
      */
     func cancelScheduleFlush() {
-        flushTimer?.invalidate()
-        flushTimer = nil
+        let allTimers = lock.withLock {
+            defer { timers = [:] }
+            return timers.values.map(\.timer)
+        }
+        allTimers.forEach { $0.invalidate() }
     }
 
     /**
