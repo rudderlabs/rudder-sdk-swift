@@ -103,7 +103,7 @@ final class FlushPolicyFacade {
     func cancelSchedule() {
         self.activePolicies
             .compactMap { $0 as? FrequencyFlushPolicy }
-            .forEach { $0.cancelScheduleFlush() }
+            .forEach { $0.cancelScheduleFlush(analytics: self.analytics) }
     }
 
     /// Updates the event count for count-based policies.

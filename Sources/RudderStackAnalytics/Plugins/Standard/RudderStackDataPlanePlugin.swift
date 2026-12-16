@@ -29,6 +29,13 @@ final class RudderStackDataPlanePlugin: EventPlugin {
     func flush() {
         self.eventQueue?.flush()
     }
+
+    /**
+     Stops the event queue, and returns after it finishes its last work on the store.
+     */
+    func stop() async {
+        await self.eventQueue?.stopAndWait()
+    }
 }
 
 // MARK: - Incoming Events

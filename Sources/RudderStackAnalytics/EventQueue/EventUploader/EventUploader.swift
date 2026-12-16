@@ -18,9 +18,10 @@ final class EventUploader {
     private let backoff: BackoffPolicyHandler
     private let retryHeadersProvider: RetryHeadersProvider
     private var lastBatchAnonymousId: String = ""
+    @Synchronized private var uploadTask: Task<Void, Never>?
     
     private var storage: Storage {
-        return self.analytics.configuration.storage
+        return self.analytics.storage
     }
     
     init(analytics: Analytics, uploadChannel: AsyncChannel<String>, retryHeadersProvider: RetryHeadersProvider? = nil) {
@@ -32,7 +33,7 @@ final class EventUploader {
     }
     
     func start() {
-        Task { [weak self] in
+        self.uploadTask = Task { [weak self] in
             guard let self else { return }
             
             for await _ in self.uploadChannel.receive() {
@@ -70,9 +71,19 @@ final class EventUploader {
         }
     }
     
+    /**
+     Stops the uploader at once. The cancel ends an upload or a backoff wait in flight, and the batch stays in storage for the next instance.
+     */
     func stop() {
-        guard !self.uploadChannel.isClosed else { return }
         self.uploadChannel.close()
+        self.uploadTask?.cancel()
+    }
+
+    /**
+     Returns after the upload task ends. `stop()` cancels the task, so this returns soon after `stop()`.
+     */
+    func waitUntilStopped() async {
+        await self.uploadTask?.value
     }
 }
 
@@ -111,13 +122,15 @@ extension EventUploader {
                 shouldRetry = false
                 
             case .failure(let error):
+                // A request that stop() cancelled is no failed attempt. A server answer that arrives with the cancel is still handled.
+                if Task.isCancelled, error is RetryableEventUploadError { return .paused }
                 await self.handleBatchUploadFailure(error, reference: reference, batchId: batchId, timestampInMillis: currentTimestampInMillis)
                 shouldRetry = error is RetryableEventUploadError
                 isSourceNotFound = (error as? NonRetryableEventUploadError) == .error404
             }
-        } while shouldRetry && self.isSourceEnabled
+        } while shouldRetry && self.isSourceEnabled && !self.analytics.isAnalyticsShutdown && !Task.isCancelled
 
-        // The source became disabled during the retries; the retry headers stay for the next attempt.
+        // The source became disabled, the instance shut down, or the uploader stopped during the retries; the retry headers stay for the next attempt.
         if shouldRetry {
             await self.backoff.reset()
             return .paused

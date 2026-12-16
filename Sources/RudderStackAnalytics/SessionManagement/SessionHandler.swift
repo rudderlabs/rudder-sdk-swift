@@ -35,6 +35,8 @@ final class SessionHandler: TypeIdentifiable {
     private var isFirstForegroundPending = true
     // Guarded by `sessionLock`.
     private var isAutomaticTrackingActive = false
+    // Guarded by `sessionLock`. Separate from automatic tracking, so events queued before shutdown still start a session.
+    private var receivesLifecycleCallbacks = true
     
     var analytics: Analytics
     
@@ -175,20 +177,35 @@ extension SessionHandler: LifecycleEventListener {
         self.analytics.lifecycleObserver?.removeObserver(self)
     }
     
+    /// Stops the lifecycle callbacks, including one already in flight. Events can still start and extend a session.
+    func stopLifecycleCallbacks() {
+        withSessionLock { receivesLifecycleCallbacks = false }
+        self.analytics.lifecycleObserver?.removeObserver(self)
+    }
+
     // MARK: - Lifecycle Event Handlers
     
+    // Each callback checks and acts under one lock, so no callback acts after `stopLifecycleCallbacks()` returns.
     func onBackground() {
-        self.updateSessionLastActivityTime()
+        withSessionLock {
+            guard receivesLifecycleCallbacks else { return }
+            self.updateSessionLastActivityTime()
+        }
     }
-    
+
     func onForeground() {
-        self.startSessionOnForegroundIfNeeded()
+        withSessionLock {
+            guard receivesLifecycleCallbacks else { return }
+            self.startSessionOnForegroundIfNeeded()
+        }
     }
-    
+
     func onTerminate() {
         // Time in the background is not activity, so only an app that ends in the foreground records it.
-        guard isInForeground else { return }
-        self.updateSessionLastActivityTime()
+        withSessionLock {
+            guard receivesLifecycleCallbacks, isInForeground else { return }
+            self.updateSessionLastActivityTime()
+        }
     }
 }
 

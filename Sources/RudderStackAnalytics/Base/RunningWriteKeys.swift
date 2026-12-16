@@ -39,23 +39,34 @@ public enum RunningWriteKeys {
     }
 
     /**
-     Records `analytics` for its write key. Returns `false` when another running instance already holds it.
+     Records `analytics` for its write key. Returns a signal that completes when the store is free,
+     or `nil` when another running instance holds the write key.
      */
-    static func claim(_ analytics: Analytics) -> Bool {
+    static func claim(_ analytics: Analytics) -> StoreSignal? {
         let writeKey = analytics.configuration.writeKey
-        var claimed = false
+        var storeFree: StoreSignal?
         $instances.modify { instances in
-            let holder = instances[writeKey]?.analytics
-            claimed = holder == nil || holder?.isAnalyticsShutdown == true
-            if claimed {
-                instances[writeKey] = WeakAnalytics(analytics: analytics)
-            }
+            let previous = instances[writeKey]?.analytics
+            guard previous == nil || previous?.isAnalyticsShutdown == true else { return }
+            instances[writeKey] = WeakAnalytics(analytics: analytics)
+            storeFree = previous?.storeClosed ?? .completed
         }
-        return claimed
+        return storeFree
     }
 
     /**
-     Frees the write key of `analytics`, when `analytics` holds it.
+     Runs `body` when `analytics` still holds its write key. No instance can claim the write key while `body` runs.
+     */
+    static func whileHeld(by analytics: Analytics, _ body: () -> Void) {
+        let writeKey = analytics.configuration.writeKey
+        $instances.modify { instances in
+            guard instances[writeKey]?.analytics === analytics else { return }
+            body()
+        }
+    }
+
+    /**
+     Frees the write key of `analytics`, when `analytics` holds it. The instance calls it after it closes its store.
      */
     static func release(_ analytics: Analytics) {
         let writeKey = analytics.configuration.writeKey

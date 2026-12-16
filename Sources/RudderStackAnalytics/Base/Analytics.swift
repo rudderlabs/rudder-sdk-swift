@@ -63,6 +63,17 @@ public class Analytics {
      Tracks the shutdown state of the analytics instance.
      */
     @Synchronized private(set) var isAnalyticsShutdown: Bool = false
+
+    // Completes after this instance closes its store, so the next instance for the write key may write to it.
+    let storeClosed = StoreSignal()
+
+    // Completes when the previous instance for the write key closes the store.
+    private var storeFree = StoreSignal.completed
+
+    /**
+     The storage of this instance. Its event writes wait while the previous instance for the write key still closes the store.
+     */
+    private(set) var storage: Storage
     
     /**
      The per-instance logger, built from the configuration at init time.
@@ -82,11 +93,14 @@ public class Analytics {
     /**
      Initializes the `Analytics` with the given configuration.
      
+     When an earlier instance for the same write key still closes its store, this instance starts at once, and its event writes wait for the close.
+
      - Parameter configuration: The configuration object containing settings and storage details.
      */
     public init(configuration: Configuration) {
         self.configuration = configuration
         self.logger = configuration.logger
+        self.storage = configuration.storage
         self.processEventChannel = AsyncChannel()
 
         self.userIdentityState = createState(initialState: UserIdentity.initializeState(configuration.storage))
@@ -94,10 +108,15 @@ public class Analytics {
 
         self.consentManagementState = createState(initialState: ConsentManagement.initialState(configuration.consentManagement))
 
-        guard RunningWriteKeys.claim(self) else {
+        guard let storeFree = RunningWriteKeys.claim(self) else {
             self.isAnalyticsShutdown = true
             self.logger.error(log: "Analytics: An instance for this write key already runs in this process. This instance does not start and ignores every call. Reuse the running instance, or call shutdown() on it first.", error: nil)
             return
+        }
+        self.storeFree = storeFree
+        if !storeFree.isComplete {
+            // Two instances never write to one store at once.
+            self.storage = GatedStorage(storage: configuration.storage, storeFree: storeFree)
         }
 
         if configuration.consentManagement.enabled, !self.consentManagementState.value.active {
@@ -331,8 +350,9 @@ extension Analytics {
     public func shutdown() {
         guard self.isAnalyticsActive else { return }
         logger.debug(log: "Analytics: Shutting down analytics")
+        // Before a replacement can start, so a lifecycle callback of this instance cannot change the session that the replacement saves.
+        self.sessionHandler?.stopLifecycleCallbacks()
         self.isAnalyticsShutdown = true
-        RunningWriteKeys.release(self)
         self.processEventChannel.close()
     }
     
@@ -344,17 +364,27 @@ extension Analytics {
      If the write key is invalid, it also clears the storage.
      */
     private func shutdownHook() async {
+        let dataPlanePlugin = self.pluginChain?.find(type: RudderStackDataPlanePlugin.self)
         self.pluginChain?.removeAll()
         self.pluginChain = nil
-        
+
         await self.referenceCleanup()
-    
+        // After the lifecycle observers detach, so a replacement's session is not changed while the store closes.
+        await dataPlanePlugin?.stop()
+
         if self.isInvalidWriteKey {
-            await self.storage.removeAll()
+            // The events of a replacement wait for this instance to close the store, so this removes only this instance's batches.
+            await self.storage.removeAllEvents()
+            // A replacement that already claimed the write key owns the saved values, such as its user ID and traits.
+            RunningWriteKeys.whileHeld(by: self) { self.storage.removeAllValues() }
             logger.error(log: "Analytics: Invalid write key. Storage cleared", error: nil)
         }
         
+        // The store closes only after it is free, so each instance in a chain waits for the one before it.
+        await self.storeFree.wait()
         logger.debug(log: "Analytics: Shutdown complete")
+        self.storeClosed.complete()
+        RunningWriteKeys.release(self)
     }
 
     /**
@@ -468,7 +498,7 @@ extension Analytics {
             carrier.createdInForeground = self.lifecycleObserver?.foregroundState
             event = carrier
         }
-        
+
         do {
             try self.processEventChannel.send(event)
         } catch {
@@ -636,15 +666,6 @@ extension Analytics {
     public var traits: Traits? {
         return self.isAnalyticsActive ? self.userIdentityState.value.traits : nil
     }
-    
-    /**
-     A computed property that provides access to the storage instance from the configuration.
-     
-     This property retrieves the `Storage` instance associated with the current configuration.
-     
-     - Returns: The `Storage` instance from `self.configuration`.
-     */
-    var storage: Storage { self.configuration.storage }
 }
 
 // MARK: - DeepLink Tracking

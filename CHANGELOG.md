@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.1](https://github.com/rudderlabs/rudder-monorepo-swift/compare/swift-sdk-2.3.0...swift-sdk-2.3.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **analytics:** free the write key only after shutdown closes the event store ([#105](https://github.com/rudderlabs/rudder-monorepo-swift/issues/105)) ([d6c6632](https://github.com/rudderlabs/rudder-monorepo-swift/commit/d6c6632f391d8d45f57959e4966f14523e0dfc16))
+
 ## [2.3.0](https://github.com/rudderlabs/rudder-monorepo-swift/compare/swift-sdk-2.2.0...swift-sdk-2.3.0) (2026-11-23)
 
 

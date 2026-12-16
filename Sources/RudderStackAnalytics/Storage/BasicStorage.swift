@@ -31,8 +31,11 @@ final class BasicStorage: Storage, TypeIdentifiable {
         return self.storageMode
     }
     
-    func removeAll() async {
+    func removeAllEvents() async {
         await self.dataStore.removeAll()
+    }
+
+    func removeAllValues() {
         self.keyValueStore.removeAll()
     }
 }
